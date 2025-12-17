@@ -1,13 +1,14 @@
 """
 FastAPI entry point for browser-use agent.
 Accepts URL and action, maintains browser session state between requests.
-Includes Daily.co streaming capabilities.
+Includes LiveKit streaming capabilities.
 """
 
 import asyncio
 import logging
 import os
 import sys
+import subprocess
 import uuid
 from typing import Optional
 
@@ -45,6 +46,9 @@ app.add_middleware(
 # In production, use Redis or a database
 active_sessions: dict[str, dict] = {}
 
+# Screenshot cache: {session_id: {"screenshot": base64, "timestamp": time}}
+screenshot_cache: dict[str, dict] = {}
+
 # Agent configuration - easily toggle judge evaluation
 USE_JUDGE = False  # Set to True to enable judge evaluation of agent tasks
 
@@ -53,22 +57,55 @@ USE_JUDGE = False  # Set to True to enable judge evaluation of agent tasks
 HEADLESS_MODE = os.getenv("HEADLESS_MODE", "false").lower() == "true"
 logger.info(f"🖥️ Headless mode: {HEADLESS_MODE}")
 
+# API URL for bot to connect (use localhost for local dev, GCP URL for production)
+FASTAPI_URL = os.getenv("FASTAPI_URL", "http://localhost:8080")
+logger.info(f"🔗 FastAPI URL for bot: {FASTAPI_URL}")
+
+# Chrome args for Docker/Cloud Run environments
+CHROME_ARGS = [
+    '--no-sandbox',  # Required for Docker
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',  # Overcome limited resource problems
+    '--disable-gpu',  # Disable GPU acceleration
+    '--disable-software-rasterizer',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-default-apps',
+    '--disable-sync',
+    '--metrics-recording-only',
+    '--no-first-run',
+    '--safebrowsing-disable-auto-update',
+    '--disable-blink-features=AutomationControlled',
+] if HEADLESS_MODE else []  # Only apply these flags in headless/Cloud Run mode
+
 
 # ============================================================================
-# Models for Daily Streaming
+# Models for LiveKit Streaming
 # ============================================================================
 
 class CreateRoomRequest(BaseModel):
-    """Request model for creating a Daily room"""
+    """Request model for creating a LiveKit room"""
     session_id: str
     room_name: Optional[str] = None
 
 
 class CreateRoomResponse(BaseModel):
     """Response model for room creation"""
-    room_url: str
     room_name: str
+    url: str
     session_id: str
+
+
+class GetTokenRequest(BaseModel):
+    """Request model for getting LiveKit token"""
+    roomName: str
+    participantName: str = "viewer"
+
+
+class GetTokenResponse(BaseModel):
+    """Response model for token generation"""
+    token: str
+    url: str
 
 
 class ScreenshotResponse(BaseModel):
@@ -166,6 +203,7 @@ async def execute_action(request: ActionRequest):
                     headless=HEADLESS_MODE,
                     window_size={'width': 1280, 'height': 720},
                     keep_alive=True,
+                    args=CHROME_ARGS,
                 )
                 await browser.start()
                 session_data["browser"] = browser
@@ -188,6 +226,7 @@ async def execute_action(request: ActionRequest):
                 headless=HEADLESS_MODE,  # Auto-detects from environment
                 window_size={'width': 1280, 'height': 720},
                 keep_alive=True,  # Keep browser alive between requests
+                args=CHROME_ARGS,  # Add Docker/Cloud Run specific flags
             )
             
             # Start browser session ONCE - this creates the browser window
@@ -448,7 +487,7 @@ IMPORTANT:
             # Get results from history
             success = history.is_done() and history.is_successful() is not False
             steps_taken = history.number_of_steps()
-            urls_visited = history.urls()
+            urls_visited = [url for url in history.urls() if url is not None]
         
         # Get current URL from browser after action
         try:
@@ -500,64 +539,175 @@ async def list_sessions():
 
 
 # ============================================================================
-# Daily.co Streaming Endpoints
+# LiveKit Streaming Endpoints
 # ============================================================================
 
+# Global room info storage (for /room-info endpoint)
+_current_room_info: Optional[dict] = None
+
 @app.post("/streaming/create-room", response_model=CreateRoomResponse)
-async def create_daily_room(request: CreateRoomRequest):
+async def create_livekit_room(request: CreateRoomRequest):
     """
-    Create a Daily.co room for streaming a browser session.
-    Also starts a Pipecat bot to stream the browser video.
+    Create a LiveKit room for streaming a browser session.
+    Also starts a bot to stream the browser video.
     
-    Requires DAILY_API_KEY environment variable to be set.
+    Requires LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET environment variables.
     """
+    global _current_room_info  # Declare global at the top of the function
+    
     if request.session_id not in active_sessions:
         raise HTTPException(status_code=404, detail="Session not found")
     
     try:
-        from daily_service import get_daily_service
+        from livekit_service import get_livekit_service
         from browser_bot import start_bot_for_session
         
-        daily_service = get_daily_service()
-        if not daily_service:
+        livekit_service = get_livekit_service()
+        if not livekit_service:
             raise HTTPException(
                 status_code=500,
-                detail="Daily.co service not configured. Set DAILY_API_KEY environment variable."
+                detail="LiveKit service not configured. Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET environment variables."
             )
         
         # Create room
-        room_data = await daily_service.create_room(
-            name=request.room_name,
-            privacy="public"
+        room_data = await livekit_service.create_room(
+            name=request.room_name
+        )
+        
+        # Generate bot token (async method)
+        bot_token = await livekit_service.generate_token(
+            room_name=room_data["name"],
+            participant_name="browser-bot",
+            is_agent=True
         )
         
         # Store room info in session
-        active_sessions[request.session_id]["daily_room"] = {
+        active_sessions[request.session_id]["livekit_room"] = {
             "url": room_data["url"],
             "name": room_data["name"]
         }
         
-        logger.info(f"✅ Created Daily room for session {request.session_id[:8]}: {room_data['name']}")
+        # Store globally for /room-info endpoint
+        _current_room_info = {
+            "roomName": room_data["name"],
+            "url": room_data["url"]
+        }
         
-        # Start Pipecat bot to stream browser video
-        logger.info(f"🤖 Starting browser streaming bot...")
-        bot_id = await start_bot_for_session(
-            session_id=request.session_id,
-            room_url=room_data["url"],
-            fastapi_url="http://localhost:8000"
-        )
+        logger.info(f"✅ Created LiveKit room for session {request.session_id[:8]}: {room_data['name']}")
         
-        active_sessions[request.session_id]["bot_id"] = bot_id
-        logger.info(f"✅ Bot started: {bot_id}")
+        # Start bot to stream browser video - ONLY after room is successfully created
+        try:
+            logger.info(f"🤖 Starting browser streaming bot (Node.js)...")
+            import subprocess
+            import os
+            import sys
+            
+            # Get the path to browser_bot.js
+            daily_streaming_dir = os.path.join(os.path.dirname(__file__), "daily_streaming")
+            bot_script = os.path.join(daily_streaming_dir, "browser_bot.js")
+            
+            if not os.path.exists(bot_script):
+                raise Exception(f"Bot script not found: {bot_script}")
+            
+            # Start Node.js bot process (non-blocking, let it run in background)
+            bot_process = subprocess.Popen(
+                [
+                    "node",
+                    bot_script,
+                    room_data["url"],
+                    room_data["name"],
+                    bot_token,
+                    request.session_id,
+                    FASTAPI_URL
+                ],
+                cwd=daily_streaming_dir,
+                stdout=sys.stdout,  # Show output in console
+                stderr=sys.stderr,  # Show errors in console
+            )
+            
+            bot_id = f"bot-{request.session_id}"
+            active_sessions[request.session_id]["bot_id"] = bot_id
+            active_sessions[request.session_id]["bot_process"] = bot_process
+            
+            logger.info(f"✅ Bot started: {bot_id} (PID: {bot_process.pid})")
+        except Exception as bot_error:
+            # If bot fails to start, clean up the room we just created
+            logger.error(f"❌ Failed to start bot: {bot_error}", exc_info=True)
+            try:
+                await livekit_service.delete_room(room_data["name"])
+                logger.info(f"🧹 Cleaned up room {room_data['name']} due to bot startup failure")
+            except:
+                pass
+            
+            # Clear room info
+            _current_room_info = None
+            if "livekit_room" in active_sessions[request.session_id]:
+                del active_sessions[request.session_id]["livekit_room"]
+            
+            raise HTTPException(
+                status_code=500,
+                detail=f"Room created but bot failed to start: {str(bot_error)}"
+            )
         
         return CreateRoomResponse(
-            room_url=room_data["url"],
             room_name=room_data["name"],
+            url=room_data["url"],
             session_id=request.session_id
         )
         
+    except HTTPException:
+        # Re-raise HTTP exceptions (like 404, 500 with details)
+        raise
     except Exception as e:
-        logger.error(f"Error creating Daily room: {e}", exc_info=True)
+        logger.error(f"Error creating LiveKit room: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/streaming/room-info")
+async def get_room_info():
+    """
+    Get current LiveKit room information.
+    Used by client to discover available rooms.
+    Returns null if no room is available yet (instead of 404 to avoid log spam).
+    """
+    global _current_room_info
+    if not _current_room_info:
+        # Return null instead of 404 to avoid log spam when client polls before room creation
+        return None
+    return _current_room_info
+
+
+@app.post("/streaming/get-token", response_model=GetTokenResponse)
+async def get_token(request: GetTokenRequest):
+    """
+    Generate a LiveKit access token for a participant.
+    
+    Requires LIVEKIT_API_KEY and LIVEKIT_API_SECRET environment variables.
+    """
+    try:
+        from livekit_service import get_livekit_service
+        
+        livekit_service = get_livekit_service()
+        if not livekit_service:
+            raise HTTPException(
+                status_code=500,
+                detail="LiveKit service not configured. Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET environment variables."
+            )
+        
+        # Generate token
+        token = await livekit_service.generate_token(
+            room_name=request.roomName,
+            participant_name=request.participantName,
+            is_agent=False
+        )
+        
+        return GetTokenResponse(
+            token=token,
+            url=livekit_service.url
+        )
+        
+    except Exception as e:
+        logger.error(f"Error generating token: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -567,9 +717,21 @@ async def get_screenshot(session_id: str):
     Get the latest screenshot from a browser session.
     
     Returns base64-encoded PNG image data.
+    Uses caching to return last successful screenshot if new capture fails or is slow.
     """
+    import time
+    
     if session_id not in active_sessions:
         raise HTTPException(status_code=404, detail="Session not found")
+    
+    # Return cached screenshot if available and recent (< 1 second old)
+    if session_id in screenshot_cache:
+        cache_age = time.time() - screenshot_cache[session_id]["timestamp"]
+        if cache_age < 1.0:  # Cache valid for 1 second
+            return ScreenshotResponse(
+                screenshot=screenshot_cache[session_id]["screenshot"],
+                session_id=session_id
+            )
     
     try:
         session_data = active_sessions[session_id]
@@ -578,29 +740,57 @@ async def get_screenshot(session_id: str):
         # Get current page
         page = await browser.get_current_page()
         if not page:
+            # Return cached if available, even if old
+            if session_id in screenshot_cache:
+                logger.warning(f"Using cached screenshot (no active page)")
+                return ScreenshotResponse(
+                    screenshot=screenshot_cache[session_id]["screenshot"],
+                    session_id=session_id
+                )
             raise HTTPException(status_code=500, detail="No active page in browser")
         
-        # Capture screenshot
-        screenshot_bytes = await page.screenshot()
+        # Capture screenshot with timeout
+        try:
+            screenshot_b64 = await asyncio.wait_for(page.screenshot(), timeout=2.0)
+            
+            # Cache the successful screenshot
+            screenshot_cache[session_id] = {
+                "screenshot": screenshot_b64,
+                "timestamp": time.time()
+            }
+            
+            return ScreenshotResponse(
+                screenshot=screenshot_b64,
+                session_id=session_id
+            )
+        except asyncio.TimeoutError:
+            # Return cached screenshot if available
+            if session_id in screenshot_cache:
+                logger.warning(f"Screenshot timeout, returning cached version")
+                return ScreenshotResponse(
+                    screenshot=screenshot_cache[session_id]["screenshot"],
+                    session_id=session_id
+                )
+            raise HTTPException(status_code=504, detail="Screenshot capture timed out")
         
-        # Convert to base64
-        import base64
-        screenshot_b64 = base64.b64encode(screenshot_bytes).decode('utf-8')
-        
-        return ScreenshotResponse(
-            screenshot=screenshot_b64,
-            session_id=session_id
-        )
-        
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error capturing screenshot: {e}", exc_info=True)
+        # Return cached if available
+        if session_id in screenshot_cache:
+            logger.warning(f"Error in screenshot, returning cached version")
+            return ScreenshotResponse(
+                screenshot=screenshot_cache[session_id]["screenshot"],
+                session_id=session_id
+            )
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.delete("/streaming/end-stream/{session_id}")
 async def end_stream(session_id: str):
     """
-    End a streaming session and cleanup Daily room and bot.
+    End a streaming session and cleanup LiveKit room and bot.
     """
     if session_id not in active_sessions:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -609,25 +799,31 @@ async def end_stream(session_id: str):
         session_data = active_sessions[session_id]
         
         # Stop bot if it exists
-        if "bot_id" in session_data:
+        if "bot_process" in session_data:
             try:
-                from browser_bot import stop_bot
-                await stop_bot(session_data["bot_id"])
-                logger.info(f"✅ Stopped bot: {session_data['bot_id']}")
+                bot_process = session_data["bot_process"]
+                if bot_process.poll() is None:  # Process is still running
+                    bot_process.terminate()
+                    try:
+                        bot_process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        bot_process.kill()
+                        bot_process.wait()
+                logger.info(f"✅ Stopped bot process: {session_data.get('bot_id', 'unknown')}")
             except Exception as e:
                 logger.warning(f"Failed to stop bot: {e}")
         
-        # Delete Daily room if it exists
-        if "daily_room" in session_data:
+        # Delete LiveKit room if it exists
+        if "livekit_room" in session_data:
             try:
-                from daily_service import get_daily_service
-                daily_service = get_daily_service()
-                if daily_service:
-                    room_name = session_data["daily_room"]["name"]
-                    await daily_service.delete_room(room_name)
-                    logger.info(f"✅ Deleted Daily room: {room_name}")
+                from livekit_service import get_livekit_service
+                livekit_service = get_livekit_service()
+                if livekit_service:
+                    room_name = session_data["livekit_room"]["name"]
+                    await livekit_service.delete_room(room_name)
+                    logger.info(f"✅ Deleted LiveKit room: {room_name}")
             except Exception as e:
-                logger.warning(f"Failed to delete Daily room: {e}")
+                logger.warning(f"Failed to delete LiveKit room: {e}")
         
         logger.info(f"Stream ended for session {session_id[:8]}")
         return {"message": "Stream ended successfully", "session_id": session_id}
@@ -651,16 +847,16 @@ async def close_session(session_id: str):
         session_data = active_sessions[session_id]
         browser = session_data["browser"]
         
-        # Delete Daily room if exists
-        if "daily_room" in session_data:
+        # Delete LiveKit room if exists
+        if "livekit_room" in session_data:
             try:
-                from daily_service import get_daily_service
-                daily_service = get_daily_service()
-                if daily_service:
-                    room_name = session_data["daily_room"]["name"]
-                    await daily_service.delete_room(room_name)
+                from livekit_service import get_livekit_service
+                livekit_service = get_livekit_service()
+                if livekit_service:
+                    room_name = session_data["livekit_room"]["name"]
+                    await livekit_service.delete_room(room_name)
             except Exception as e:
-                logger.warning(f"Failed to delete Daily room: {e}")
+                logger.warning(f"Failed to delete LiveKit room: {e}")
         
         # Close browser
         await browser.close()
@@ -694,9 +890,9 @@ if __name__ == "__main__":
     print("="*60)
     print("Browser-Use FastAPI Agent")
     print("="*60)
-    print("\nStarting server on http://localhost:8000")
-    print("API docs available at http://localhost:8000/docs")
+    print("\nStarting server on http://localhost:8080")
+    print("API docs available at http://localhost:8080/docs")
     print("\nMake sure OPENAI_API_KEY is set in your environment!")
     print("="*60)
     
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8080)
